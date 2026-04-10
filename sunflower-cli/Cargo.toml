@@ -1,0 +1,13 @@
+[package]
+name = "sunflower-cli"
+version.workspace = true
+edition.workspace = true
+description = "Command-line interface for the Sunflower Java decompiler"
+
+[[bin]]
+name = "sunflower"
+path = "src/main.rs"
+
+[dependencies]
+sunflower-core = { workspace = true }
+anyhow = { workspace = true }

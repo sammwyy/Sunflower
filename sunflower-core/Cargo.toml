@@ -1,0 +1,10 @@
+[package]
+name = "sunflower-core"
+version.workspace = true
+edition.workspace = true
+description = "Core Java bytecode decompiler library"
+
+[dependencies]
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+zip = { version = "0.6", default-features = false, features = ["deflate"] }

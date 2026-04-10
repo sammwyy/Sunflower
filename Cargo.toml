@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "sunflower-core",
+    "sunflower-cli",
+    "sunflower-wasm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Sunflower Contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+sunflower-core = { path = "sunflower-core" }
+thiserror = "1.0"
+anyhow = "1.0"
