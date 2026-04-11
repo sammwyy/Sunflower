@@ -1,0 +1,16 @@
+{
+  "name": "sunflower-wasm",
+  "type": "module",
+  "description": "WebAssembly bindings for the Sunflower Java decompiler",
+  "version": "0.1.0",
+  "files": [
+    "sunflower_wasm_bg.wasm",
+    "sunflower_wasm.js",
+    "sunflower_wasm.d.ts"
+  ],
+  "main": "sunflower_wasm.js",
+  "types": "sunflower_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
