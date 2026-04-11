@@ -8,6 +8,8 @@ pub struct FieldNode {
     pub java_type: String,
     pub access: u16,
     pub constant_value: Option<ConstantValue>,
+    pub signature: Option<String>,
+    pub annotations: Vec<Annotation>,
 }
 
 /// A method (or constructor) declared in a class.
@@ -20,6 +22,8 @@ pub struct MethodNode {
     pub return_type: String,
     pub body: Option<MethodBody>,
     pub exceptions: Vec<String>,
+    pub signature: Option<String>,
+    pub annotations: Vec<Annotation>,
 }
 
 /// A single method parameter.
@@ -27,6 +31,22 @@ pub struct MethodNode {
 pub struct ParamNode {
     pub name: String,
     pub java_type: String,
+    pub annotations: Vec<Annotation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub type_name: String,
+    pub values: Vec<(String, AnnotationValue)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AnnotationValue {
+    Const(ConstantValue),
+    Enum { type_name: String, value: String },
+    Class(String),
+    Annotation(Annotation),
+    Array(Vec<AnnotationValue>),
 }
 
 /// Debug symbol entry from the LocalVariableTable attribute.

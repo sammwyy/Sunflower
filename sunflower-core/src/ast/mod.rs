@@ -15,6 +15,17 @@ pub struct ClassNode {
     pub methods: Vec<MethodNode>,
     pub source_file: Option<String>,
     pub class_kind: ClassKind,
+    pub signature: Option<String>,
+    pub inner_classes: Vec<InnerClassNode>,
+    pub annotations: Vec<Annotation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InnerClassNode {
+    pub inner_class: String,
+    pub outer_class: Option<String>,
+    pub inner_name: Option<String>,
+    pub access: u16,
 }
 
 impl ClassNode {

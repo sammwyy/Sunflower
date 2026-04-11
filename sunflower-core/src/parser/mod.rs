@@ -1,12 +1,15 @@
 // Parses raw `.class` file bytes into a ClassNode AST.
 
-mod reader;
 mod attributes;
 mod instructions;
+mod reader;
+pub mod signatures;
 
 use crate::ast::*;
 use crate::error::SunflowerError;
-use crate::types::{AccessFlags, Constant, ConstantPool, parse_method_descriptor, parse_type_descriptor};
+use crate::types::{
+    parse_method_descriptor, parse_type_descriptor, AccessFlags, Constant, ConstantPool,
+};
 use reader::ByteReader;
 
 const MAGIC: u32 = 0xCAFEBABE;
@@ -68,11 +71,26 @@ impl<'a> ClassParser<'a> {
 
         let attr_count = self.reader.read_u16()? as usize;
         let mut source_file = None;
+        let mut signature = None;
+        let mut inner_classes = Vec::new();
+        let mut annotations = Vec::new();
         for _ in 0..attr_count {
-            if let Some(sf) = attributes::parse_source_file_attr(&mut self.reader, &cp)? {
-                source_file = Some(sf);
-            } else {
-                // Other class-level attributes are skipped.
+            let attr_name_idx = self.reader.read_u16()?;
+            let attr_len = self.reader.read_u32()? as usize;
+            let attr_name = cp.get_utf8(attr_name_idx).unwrap_or("").to_owned();
+
+            match attr_name.as_str() {
+                "SourceFile" => {
+                    source_file = Some(cp.get_utf8(self.reader.read_u16()?)?.to_owned())
+                }
+                "Signature" => signature = Some(cp.get_utf8(self.reader.read_u16()?)?.to_owned()),
+                "InnerClasses" => {
+                    inner_classes = attributes::parse_inner_classes_attr(&mut self.reader, &cp)?
+                }
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    annotations.push(attributes::parse_annotations(&mut self.reader, &cp)?);
+                }
+                _ => self.reader.skip(attr_len)?,
             }
         }
 
@@ -99,6 +117,9 @@ impl<'a> ClassParser<'a> {
             methods,
             source_file,
             class_kind,
+            signature,
+            inner_classes,
+            annotations: annotations.into_iter().flatten().collect(),
         })
     }
 
@@ -115,9 +136,9 @@ impl<'a> ClassParser<'a> {
                     let bytes = self.reader.read_bytes(len)?;
                     Constant::Utf8(String::from_utf8(bytes.to_vec())?)
                 }
-                3  => Constant::Integer(self.reader.read_i32()?),
-                4  => Constant::Float(f32::from_bits(self.reader.read_u32()?)),
-                5  => {
+                3 => Constant::Integer(self.reader.read_i32()?),
+                4 => Constant::Float(f32::from_bits(self.reader.read_u32()?)),
+                5 => {
                     let v = Constant::Long(self.reader.read_i64()?);
                     entries[i] = v;
                     i += 1;
@@ -125,7 +146,7 @@ impl<'a> ClassParser<'a> {
                     i += 1;
                     continue;
                 }
-                6  => {
+                6 => {
                     let v = Constant::Double(f64::from_bits(self.reader.read_u64()?));
                     entries[i] = v;
                     i += 1;
@@ -133,9 +154,13 @@ impl<'a> ClassParser<'a> {
                     i += 1;
                     continue;
                 }
-                7  => Constant::Class { name_index: self.reader.read_u16()? },
-                8  => Constant::String { string_index: self.reader.read_u16()? },
-                9  => Constant::FieldRef {
+                7 => Constant::Class {
+                    name_index: self.reader.read_u16()?,
+                },
+                8 => Constant::String {
+                    string_index: self.reader.read_u16()?,
+                },
+                9 => Constant::FieldRef {
                     class_index: self.reader.read_u16()?,
                     name_and_type_index: self.reader.read_u16()?,
                 },
@@ -155,7 +180,9 @@ impl<'a> ClassParser<'a> {
                     reference_kind: self.reader.read_u8()?,
                     reference_index: self.reader.read_u16()?,
                 },
-                16 => Constant::MethodType { descriptor_index: self.reader.read_u16()? },
+                16 => Constant::MethodType {
+                    descriptor_index: self.reader.read_u16()?,
+                },
                 17 => Constant::Dynamic {
                     bootstrap_method_attr_index: self.reader.read_u16()?,
                     name_and_type_index: self.reader.read_u16()?,
@@ -164,9 +191,13 @@ impl<'a> ClassParser<'a> {
                     bootstrap_method_attr_index: self.reader.read_u16()?,
                     name_and_type_index: self.reader.read_u16()?,
                 },
-                19 => Constant::Module { name_index: self.reader.read_u16()? },
-                20 => Constant::Package { name_index: self.reader.read_u16()? },
-                _  => return Err(SunflowerError::InvalidConstantPoolTag(tag)),
+                19 => Constant::Module {
+                    name_index: self.reader.read_u16()?,
+                },
+                20 => Constant::Package {
+                    name_index: self.reader.read_u16()?,
+                },
+                _ => return Err(SunflowerError::InvalidConstantPoolTag(tag)),
             };
             entries[i] = entry;
             i += 1;
@@ -184,9 +215,34 @@ impl<'a> ClassParser<'a> {
 
         let attr_count = self.reader.read_u16()? as usize;
         let mut constant_value = None;
+        let mut signature = None;
+        let mut annotations = Vec::new();
+
         for _ in 0..attr_count {
-            if let Some(cv) = attributes::parse_constant_value_attr(&mut self.reader, cp)? {
-                constant_value = Some(cv);
+            let attr_name_idx = self.reader.read_u16()?;
+            let attr_len = self.reader.read_u32()? as usize;
+            let attr_name = cp.get_utf8(attr_name_idx).unwrap_or("").to_owned();
+
+            match attr_name.as_str() {
+                "ConstantValue" => {
+                    let cv_idx = self.reader.read_u16()?;
+                    let val = match cp.get(cv_idx)? {
+                        Constant::Integer(v) => ConstantValue::Int(*v),
+                        Constant::Long(v) => ConstantValue::Long(*v),
+                        Constant::Float(v) => ConstantValue::Float(*v),
+                        Constant::Double(v) => ConstantValue::Double(*v),
+                        Constant::String { string_index } => {
+                            ConstantValue::String(cp.get_utf8(*string_index)?.to_owned())
+                        }
+                        _ => ConstantValue::Int(0),
+                    };
+                    constant_value = Some(val);
+                }
+                "Signature" => signature = Some(cp.get_utf8(self.reader.read_u16()?)?.to_owned()),
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    annotations.extend(attributes::parse_annotations(&mut self.reader, cp)?);
+                }
+                _ => self.reader.skip(attr_len)?,
             }
         }
 
@@ -196,6 +252,8 @@ impl<'a> ClassParser<'a> {
             java_type,
             access,
             constant_value,
+            signature,
+            annotations,
         })
     }
 
@@ -207,18 +265,22 @@ impl<'a> ClassParser<'a> {
         let descriptor = cp.get_utf8(descriptor_index)?.to_owned();
 
         let (param_types, return_type) = parse_method_descriptor(&descriptor);
-        let params = param_types
+        let mut params: Vec<ParamNode> = param_types
             .into_iter()
             .enumerate()
             .map(|(i, t)| ParamNode {
                 name: format!("arg{}", i),
                 java_type: t,
+                annotations: Vec::new(),
             })
             .collect();
 
         let attr_count = self.reader.read_u16()? as usize;
         let mut body = None;
         let mut exceptions = Vec::new();
+        let mut signature = None;
+        let mut annotations = Vec::new();
+
         for _ in 0..attr_count {
             let attr_name_idx = self.reader.read_u16()?;
             let attr_len = self.reader.read_u32()? as usize;
@@ -235,6 +297,31 @@ impl<'a> ClassParser<'a> {
                         exceptions.push(cp.get_class_name(idx)?);
                     }
                 }
+                "Signature" => signature = Some(cp.get_utf8(self.reader.read_u16()?)?.to_owned()),
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    annotations.extend(attributes::parse_annotations(&mut self.reader, cp)?);
+                }
+                "MethodParameters" => {
+                    let p_count = self.reader.read_u8()? as usize;
+                    for i in 0..p_count {
+                        let name_idx = self.reader.read_u16()?;
+                        let _flags = self.reader.read_u16()?;
+                        if name_idx != 0 {
+                            if let Some(param) = params.get_mut(i) {
+                                param.name = cp.get_utf8(name_idx).unwrap_or("?").to_owned();
+                            }
+                        }
+                    }
+                }
+                "RuntimeVisibleParameterAnnotations" | "RuntimeInvisibleParameterAnnotations" => {
+                    let p_count = self.reader.read_u8()? as usize;
+                    for i in 0..p_count {
+                        let annos = attributes::parse_annotations(&mut self.reader, cp)?;
+                        if let Some(param) = params.get_mut(i) {
+                            param.annotations.extend(annos);
+                        }
+                    }
+                }
                 _ => {
                     self.reader.skip(attr_len)?;
                 }
@@ -249,6 +336,8 @@ impl<'a> ClassParser<'a> {
             return_type,
             body,
             exceptions,
+            signature,
+            annotations,
         })
     }
 }

@@ -1,15 +1,11 @@
 [workspace]
-members = [
-    "sunflower-core",
-    "sunflower-cli",
-    "sunflower-wasm",
-]
+members = ["sunflower-core", "sunflower-cli", "sunflower-wasm"]
 resolver = "2"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["Sunflower Contributors"]
+authors = ["Sammwy"]
 license = "MIT"
 
 [workspace.dependencies]
