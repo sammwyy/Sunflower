@@ -1,6 +1,6 @@
 // Parsers for individual class file attribute structures.
 
-use crate::ast::nodes::{ConstantValue, ExceptionHandler, MethodBody};
+use crate::ast::nodes::{ConstantValue, ExceptionHandler, LocalVariable, MethodBody};
 use crate::error::SunflowerError;
 use crate::types::{Constant, ConstantPool};
 use super::reader::ByteReader;
@@ -86,12 +86,31 @@ pub fn parse_code_attr(
         });
     }
 
-    // Skip Code sub-attributes (LocalVariableTable, LineNumberTable, etc.)
+    // Parse Code sub-attributes: extract LocalVariableTable, skip others.
     let sub_attr_count = reader.read_u16()? as usize;
+    let mut local_variables: Vec<LocalVariable> = Vec::new();
     for _ in 0..sub_attr_count {
-        reader.skip(2)?; // name index
-        let len = reader.read_u32()? as usize;
-        reader.skip(len)?;
+        let sub_name_idx = reader.read_u16()?;
+        let sub_len = reader.read_u32()? as usize;
+        let sub_name = cp.get_utf8(sub_name_idx).unwrap_or("").to_owned();
+        match sub_name.as_str() {
+            "LocalVariableTable" => {
+                let lv_count = reader.read_u16()? as usize;
+                for _ in 0..lv_count {
+                    let _start_pc  = reader.read_u16()?;
+                    let _length    = reader.read_u16()?;
+                    let name_idx   = reader.read_u16()?;
+                    let desc_idx   = reader.read_u16()?;
+                    let slot       = reader.read_u16()?;
+                    let name       = cp.get_utf8(name_idx).unwrap_or("?").to_owned();
+                    let descriptor = cp.get_utf8(desc_idx).unwrap_or("").to_owned();
+                    local_variables.push(LocalVariable { slot, name, descriptor });
+                }
+            }
+            _ => {
+                reader.skip(sub_len)?;
+            }
+        }
     }
 
     Ok(MethodBody {
@@ -99,5 +118,6 @@ pub fn parse_code_attr(
         max_locals,
         instructions,
         exception_table,
+        local_variables,
     })
 }

@@ -29,6 +29,17 @@ pub struct ParamNode {
     pub java_type: String,
 }
 
+/// Debug symbol entry from the LocalVariableTable attribute.
+#[derive(Debug, Clone)]
+pub struct LocalVariable {
+    /// Local slot index (matches ILoad/ALoad/etc. operand).
+    pub slot: u16,
+    /// Variable name as it appeared in source (e.g. `channelID`).
+    pub name: String,
+    /// JVM type descriptor (e.g. `Ljava/lang/String;`).
+    pub descriptor: String,
+}
+
 /// The parsed body of a method.
 #[derive(Debug, Clone)]
 pub struct MethodBody {
@@ -36,6 +47,8 @@ pub struct MethodBody {
     pub max_locals: u16,
     pub instructions: Vec<Instruction>,
     pub exception_table: Vec<ExceptionHandler>,
+    /// Variable names from the LocalVariableTable debug attribute (may be empty).
+    pub local_variables: Vec<LocalVariable>,
 }
 
 /// A single JVM bytecode instruction with its decoded operands.

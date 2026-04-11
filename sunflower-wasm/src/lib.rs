@@ -10,8 +10,8 @@
 
 mod types;
 
-use wasm_bindgen::prelude::*;
 use sunflower_core::Sunflower;
+use wasm_bindgen::prelude::*;
 
 /// JavaScript-facing wrapper around the core Sunflower decompiler.
 #[wasm_bindgen]
@@ -24,10 +24,6 @@ impl SunflowerWasm {
     /// Creates a new empty decompiler instance.
     #[wasm_bindgen(constructor)]
     pub fn new() -> SunflowerWasm {
-        // Forward Rust panics to the browser console.
-        #[cfg(feature = "console_error_panic_hook")]
-        console_error_panic_hook::set_once();
-
         SunflowerWasm {
             inner: Sunflower::new(),
         }
@@ -71,12 +67,8 @@ impl SunflowerWasm {
 
         let obj = js_sys::Object::new();
         for (fqn, source) in map {
-            js_sys::Reflect::set(
-                &obj,
-                &JsValue::from_str(&fqn),
-                &JsValue::from_str(&source),
-            )
-            .map_err(|e| JsError::new(&format!("{:?}", e)))?;
+            js_sys::Reflect::set(&obj, &JsValue::from_str(&fqn), &JsValue::from_str(&source))
+                .map_err(|e| JsError::new(&format!("{:?}", e)))?;
         }
         Ok(obj)
     }
@@ -95,13 +87,21 @@ impl SunflowerWasm {
     /// Returns a JS Array of all fully-qualified class names currently loaded.
     #[wasm_bindgen(js_name = classNames)]
     pub fn class_names(&self) -> Vec<String> {
-        self.inner.class_names().into_iter().map(|s| s.to_owned()).collect()
+        self.inner
+            .class_names()
+            .into_iter()
+            .map(|s| s.to_owned())
+            .collect()
     }
 
     /// Returns a JS Array of all resource files currently loaded.
     #[wasm_bindgen(js_name = resourceNames)]
     pub fn resource_names(&self) -> Vec<String> {
-        self.inner.resource_names().into_iter().map(|s| s.to_owned()).collect()
+        self.inner
+            .resource_names()
+            .into_iter()
+            .map(|s| s.to_owned())
+            .collect()
     }
 
     /// Returns the raw content of a resource file.

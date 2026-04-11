@@ -142,7 +142,8 @@ impl Decompiler {
         if is_static_init {
             out.push_str("static {\n");
             if let Some(body) = &method.body {
-                let emitter = MethodBodyEmitter::new(body);
+                let local_names = std::collections::HashMap::new();
+                let emitter = MethodBodyEmitter::new(body, local_names, false);
                 out.push_str(&emitter.emit());
             }
             out.push_str("    }\n");
@@ -180,7 +181,35 @@ impl Decompiler {
 
         out.push_str(" {\n");
         if let Some(body) = &method.body {
-            let emitter = MethodBodyEmitter::new(body);
+            let mut local_names = std::collections::HashMap::new();
+
+            if !flags.is_static() {
+                local_names.insert(0u16, "this".to_string());
+            }
+
+            // Assign `argN` names for parameter slots first (lowest priority)
+            let mut next_slot: u16 = if flags.is_static() { 0 } else { 1 };
+            for param in &method.params {
+                local_names.insert(next_slot, param.name.clone());
+                next_slot += if param.java_type == "long" || param.java_type == "double" {
+                    2
+                } else {
+                    1
+                };
+            }
+
+            // Override with real names from LocalVariableTable when present.
+            // LVT entries take priority over the generic `argN` names so that
+            // source-level symbols (channelID, listener …) are always preferred.
+            for lv in &body.local_variables {
+                // Never overwrite `this` (slot 0 for instance methods).
+                if lv.slot == 0 && !flags.is_static() {
+                    continue;
+                }
+                local_names.insert(lv.slot, lv.name.clone());
+            }
+
+            let emitter = MethodBodyEmitter::new(body, local_names, is_constructor);
             out.push_str(&emitter.emit());
         } else {
             out.push_str("        // no body\n");
