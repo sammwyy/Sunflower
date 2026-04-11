@@ -236,29 +236,74 @@ main {
     padding-left: 1rem;
 }
 
-.tree-icon {
-    width: 14px;
-    height: 14px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+/* Tree Icons */
+.tree-icon,
+.tab-icon {
+    width: 18px;
+    height: 18px;
+    display: inline-block;
+    background-color: currentColor;
+    mask-size: contain;
+    mask-repeat: no-repeat;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    -webkit-mask-repeat: no-repeat;
+    -webkit-mask-position: center;
 }
 
-.icon-collapsed::before {
-    content: '▸';
+.icon-collapsed {
+    mask-image: url('icons/chevron-right.svg');
+    -webkit-mask-image: url('icons/chevron-right.svg');
+    opacity: 0.5;
 }
 
-.icon-expanded::before {
-    content: '▾';
+.icon-expanded {
+    mask-image: url('icons/chevron-down.svg');
+    -webkit-mask-image: url('icons/chevron-down.svg');
+    opacity: 0.5;
 }
 
-.icon-file::before {
-    content: '';
-    width: 6px;
-    height: 6px;
-    border-radius: 1px;
-    background: currentColor;
-    opacity: 0.6;
+.icon-folder {
+    mask-image: url('icons/folder.svg');
+    -webkit-mask-image: url('icons/folder.svg');
+    color: var(--accent-purple);
+}
+
+.icon-java {
+    mask-image: url('icons/coffee.svg');
+    -webkit-mask-image: url('icons/coffee.svg');
+    color: var(--accent-pink);
+}
+
+.icon-text, .icon-json, .icon-xml {
+    mask-image: url('icons/file-code.svg');
+    -webkit-mask-image: url('icons/file-code.svg');
+}
+
+.icon-text {
+    mask-image: url('icons/file-text.svg');
+    -webkit-mask-image: url('icons/file-text.svg');
+}
+
+.icon-image {
+    mask-image: url('icons/file-image.svg');
+    -webkit-mask-image: url('icons/file-image.svg');
+    color: #4ec9b0;
+}
+
+.icon-archive, .icon-resource {
+    mask-image: url('icons/archive.svg');
+    -webkit-mask-image: url('icons/archive.svg');
+    color: #ce9178;
+}
+
+.icon-config {
+    mask-image: url('icons/settings.svg');
+    -webkit-mask-image: url('icons/settings.svg');
+}
+
+.tab-icon {
+    margin-right: 4px;
 }
 
 /* Editor Area */
@@ -346,11 +391,11 @@ main {
 }
 
 .badge {
-    padding: 1px 6px;
+    padding: 2px 8px;
     border-radius: 10px;
     background: var(--bg-tertiary);
     border: 1px solid var(--border-color);
-    font-size: 0.65rem;
+    font-size: 0.75rem;
     color: var(--text-secondary);
     white-space: nowrap;
 }

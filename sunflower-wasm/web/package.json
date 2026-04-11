@@ -1,0 +1,16 @@
+{
+  "name": "sunflower-wasm-web",
+  "version": "1.0.0",
+  "description": "Web for Sunflower WASM decompiler",
+  "type": "module",
+  "scripts": {
+    "build": "wasm-pack build ../ --target web --out-dir ./web/pkg",
+    "serve": "npx serve . -l 3000",
+    "dev": "npm run build && npm run serve",
+    "install-wasm": "curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh",
+    "install-wasm:win": "powershell -Command \"$p = Join-Path $env:TEMP 'wasm-pack-init.exe'; Invoke-WebRequest -Uri 'https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.14.0/wasm-pack-init.exe' -OutFile $p; Start-Process -FilePath $p -Wait\""
+  },
+  "devDependencies": {
+    "serve": "^14.2.0"
+  }
+}

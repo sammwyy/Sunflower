@@ -6,6 +6,7 @@ let openTabs = []; // Array of { fqn, size, loc }
 let activeTab = null; // String (FQN)
 let sourceCache = {}; // FQN -> Source string
 let isDecompilingAll = false;
+let expandedFolders = new Set(); // Set of folder paths
 
 async function loadWasm() {
     try {
@@ -81,7 +82,7 @@ function closeTab(id, event) {
 function setActiveTab(id) {
     activeTab = id;
     renderTabs();
-    renderFileTree();
+    updateTreeActiveState();
 
     if (id) {
         const tab = openTabs.find(t => t.id === id);
@@ -106,11 +107,11 @@ function renderTabs() {
         tab.className = `tab ${activeTab === id ? 'active' : ''}`;
 
         const icon = document.createElement('span');
-        icon.className = `tab-icon tree-icon ${isClass ? 'icon-file' : 'icon-resource'}`;
-        if (!isClass) icon.style.filter = 'hue-rotate(90deg)';
+        icon.className = `tab-icon ${getFileIcon(id, isClass)}`;
 
         const label = document.createElement('span');
-        label.textContent = id.split(/[./]/).pop();
+        const name = isClass ? id.split('.').pop() : id.split('/').pop();
+        label.textContent = name;
         label.title = id;
 
         const closeBtn = document.createElement('span');
@@ -184,7 +185,7 @@ function renderFileTree(filter = '') {
     const ul = document.createElement('div');
     ul.className = 'tree-node';
 
-    renderTreeNodes(treeData, ul, !!filter);
+    renderTreeNodes(treeData, ul, !!filter, '');
     if (ul.children.length === 0) {
         treeDiv.innerHTML = `
             <div class="empty-state-mini">
@@ -196,7 +197,17 @@ function renderFileTree(filter = '') {
     }
 }
 
-function renderTreeNodes(nodes, container, isSearching = false) {
+function updateTreeActiveState() {
+    document.querySelectorAll('.tree-item').forEach(el => {
+        if (el.dataset.id === activeTab) {
+            el.classList.add('active');
+        } else {
+            el.classList.remove('active');
+        }
+    });
+}
+
+function renderTreeNodes(nodes, container, isSearching = false, currentPath = '') {
     const sortedKeys = Object.keys(nodes).sort((a, b) => {
         if (nodes[a].isFolder && !nodes[b].isFolder) return -1;
         if (!nodes[a].isFolder && nodes[b].isFolder) return 1;
@@ -205,41 +216,55 @@ function renderTreeNodes(nodes, container, isSearching = false) {
 
     sortedKeys.forEach(key => {
         const node = nodes[key];
+        const itemPath = currentPath ? `${currentPath}/${key}` : key;
         const item = document.createElement('div');
         item.className = 'tree-item';
+        item.dataset.id = node.id || '';
         if (!node.isFolder && node.id === activeTab) item.classList.add('active');
 
         const icon = document.createElement('span');
         icon.className = 'tree-icon';
 
         if (node.isFolder) {
-            icon.classList.add(isSearching ? 'icon-expanded' : 'icon-collapsed');
+            const isExpanded = isSearching || expandedFolders.has(itemPath);
+            icon.classList.add(isExpanded ? 'icon-expanded' : 'icon-collapsed');
+            
+            const folderIcon = document.createElement('span');
+            folderIcon.className = 'tree-icon icon-folder';
+
             const label = document.createElement('span');
             label.textContent = key;
             item.appendChild(icon);
+            item.appendChild(folderIcon);
             item.appendChild(label);
 
             const childrenContainer = document.createElement('div');
             childrenContainer.className = 'tree-children';
-            childrenContainer.style.display = isSearching ? 'block' : 'none';
+            childrenContainer.style.display = isExpanded ? 'block' : 'none';
 
             item.addEventListener('click', (e) => {
                 e.stopPropagation();
-                const isExpanded = childrenContainer.style.display !== 'none';
-                childrenContainer.style.display = isExpanded ? 'none' : 'block';
-                icon.className = `tree-icon ${isExpanded ? 'icon-collapsed' : 'icon-expanded'}`;
+                const nowExpanded = childrenContainer.style.display === 'none';
+                childrenContainer.style.display = nowExpanded ? 'block' : 'none';
+                icon.className = `tree-icon ${nowExpanded ? 'icon-expanded' : 'icon-collapsed'}`;
+                
+                if (nowExpanded) {
+                    expandedFolders.add(itemPath);
+                } else {
+                    expandedFolders.delete(itemPath);
+                }
             });
 
-            renderTreeNodes(node.children, childrenContainer, isSearching);
+            renderTreeNodes(node.children, childrenContainer, isSearching, itemPath);
             container.appendChild(item);
             container.appendChild(childrenContainer);
         } else {
-            icon.classList.add(node.isClass ? 'icon-file' : 'icon-resource');
-            if (!node.isClass) icon.style.filter = 'hue-rotate(90deg)';
+            const fileIcon = document.createElement('span');
+            fileIcon.className = `tree-icon ${getFileIcon(node.id, node.isClass)}`;
             
             const label = document.createElement('span');
             label.textContent = key;
-            item.appendChild(icon);
+            item.appendChild(fileIcon);
             item.appendChild(label);
             item.addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -248,6 +273,39 @@ function renderTreeNodes(nodes, container, isSearching = false) {
             container.appendChild(item);
         }
     });
+}
+
+function getFileIcon(id, isClass) {
+    if (isClass) return 'icon-java';
+    const ext = id.split('.').pop().toLowerCase();
+    switch (ext) {
+        case 'txt':
+        case 'md':
+        case 'mf':
+            return 'icon-text';
+        case 'json':
+            return 'icon-json';
+        case 'xml':
+        case 'html':
+            return 'icon-xml';
+        case 'properties':
+        case 'yml':
+        case 'yaml':
+        case 'config':
+            return 'icon-config';
+        case 'png':
+        case 'jpg':
+        case 'jpeg':
+        case 'gif':
+        case 'svg':
+        case 'ico':
+            return 'icon-image';
+        case 'jar':
+        case 'zip':
+            return 'icon-archive';
+        default:
+            return 'icon-resource';
+    }
 }
 
 // Tree Search Event
@@ -334,7 +392,9 @@ function showDecompiledSource(fqn) {
     const pathDiv = document.getElementById('currentPath');
     const badgesDiv = document.getElementById('classBadges');
 
-    pathDiv.textContent = fqn;
+    const jarPath = fqn.replace(/\./g, '/') + '.class';
+    pathDiv.textContent = jarPath;
+    pathDiv.title = fqn; // Show FQN on hover
     badgesDiv.innerHTML = '';
     outputDiv.innerHTML = `<pre style="color: var(--text-secondary); opacity: 0.7; font-style: italic;">// Decompiling ${fqn}...</pre>`;
 
