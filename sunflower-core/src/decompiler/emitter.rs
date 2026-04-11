@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::error::SunflowerError;
-use crate::types::AccessFlags;
+use crate::types::{AccessFlags, parse_type_descriptor};
 use super::method_body::MethodBodyEmitter;
 
 pub struct Decompiler;
@@ -84,10 +84,13 @@ impl Decompiler {
             out.push('\n');
         }
 
-        // Methods
+        // Methods — skip the empty string returned for suppressed constructors.
         for method in &class.methods {
-            out.push_str(&self.emit_method(method, &class.simple_name));
-            out.push('\n');
+            let s = self.emit_method(method, &class.simple_name);
+            if !s.is_empty() {
+                out.push_str(&s);
+                out.push('\n');
+            }
         }
 
         out.push_str("}\n");
@@ -122,98 +125,122 @@ impl Decompiler {
     }
 
     fn emit_method(&self, method: &MethodNode, class_name: &str) -> String {
-        let flags = AccessFlags(method.access);
-        let mut out = String::from("    ");
-
-        let vis = flags.visibility();
-        if !vis.is_empty() {
-            out.push_str(vis);
-            out.push(' ');
-        }
-        if flags.is_static()       { out.push_str("static ");       }
-        if flags.is_final()        { out.push_str("final ");        }
-        if flags.is_abstract()     { out.push_str("abstract ");     }
-        if flags.is_synchronized() { out.push_str("synchronized "); }
-        if flags.is_native()       { out.push_str("native ");       }
-
+        let flags        = AccessFlags(method.access);
         let is_constructor = method.name == "<init>";
         let is_static_init = method.name == "<clinit>";
+        let returns_void   = method.return_type == "void";
 
+        // Build access-modifier prefix (shared by all paths below).
+        let mut prefix = String::from("    ");
+        let vis = flags.visibility();
+        if !vis.is_empty() { prefix.push_str(vis); prefix.push(' '); }
+        if flags.is_static()       { prefix.push_str("static ");       }
+        if flags.is_final()        { prefix.push_str("final ");        }
+        if flags.is_abstract()     { prefix.push_str("abstract ");     }
+        if flags.is_synchronized() { prefix.push_str("synchronized "); }
+        if flags.is_native()       { prefix.push_str("native ");       }
+
+        // ── Static initialiser ───────────────────────────────────────────────
         if is_static_init {
+            let mut out = prefix;
             out.push_str("static {\n");
             if let Some(body) = &method.body {
-                let local_names = std::collections::HashMap::new();
-                let emitter = MethodBodyEmitter::new(body, local_names, false);
+                let mut emitter = MethodBodyEmitter::new(
+                    body,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    false,
+                    true,
+                );
                 out.push_str(&emitter.emit());
             }
             out.push_str("    }\n");
             return out;
         }
 
+        // ── Build method signature ───────────────────────────────────────────
+        let mut sig = prefix;
         if is_constructor {
-            out.push_str(class_name);
+            sig.push_str(class_name);
         } else {
-            out.push_str(&method.return_type);
-            out.push(' ');
-            out.push_str(&method.name);
+            sig.push_str(&method.return_type);
+            sig.push(' ');
+            sig.push_str(&method.name);
         }
 
-        // Parameters
-        out.push('(');
-        let param_strs: Vec<String> = method
-            .params
+        sig.push('(');
+        let param_strs: Vec<String> = method.params
             .iter()
             .map(|p| format!("{} {}", p.java_type, p.name))
             .collect();
-        out.push_str(&param_strs.join(", "));
-        out.push(')');
+        sig.push_str(&param_strs.join(", "));
+        sig.push(')');
 
-        // Throws clause
         if !method.exceptions.is_empty() {
             let names: Vec<String> = method.exceptions.iter().map(|e| simple_name(e)).collect();
-            out.push_str(&format!(" throws {}", names.join(", ")));
+            sig.push_str(&format!(" throws {}", names.join(", ")));
         }
 
         if flags.is_abstract() || flags.is_native() {
-            out.push_str(";\n");
-            return out;
+            sig.push_str(";\n");
+            return sig;
         }
 
-        out.push_str(" {\n");
-        if let Some(body) = &method.body {
-            let mut local_names = std::collections::HashMap::new();
+        // ── Generate body ────────────────────────────────────────────────────
+        let body_str = if let Some(body) = &method.body {
+            // Build local_names: params first (lowest priority), then LVT overrides.
+            let mut local_names: std::collections::HashMap<u16, String> = Default::default();
+            let mut pre_declared: std::collections::HashSet<u16>        = Default::default();
 
             if !flags.is_static() {
                 local_names.insert(0u16, "this".to_string());
+                pre_declared.insert(0);
             }
 
-            // Assign `argN` names for parameter slots first (lowest priority)
             let mut next_slot: u16 = if flags.is_static() { 0 } else { 1 };
             for param in &method.params {
                 local_names.insert(next_slot, param.name.clone());
-                next_slot += if param.java_type == "long" || param.java_type == "double" {
-                    2
-                } else {
-                    1
-                };
+                pre_declared.insert(next_slot);
+                next_slot += if param.java_type == "long" || param.java_type == "double" { 2 } else { 1 };
             }
 
-            // Override with real names from LocalVariableTable when present.
-            // LVT entries take priority over the generic `argN` names so that
-            // source-level symbols (channelID, listener …) are always preferred.
             for lv in &body.local_variables {
-                // Never overwrite `this` (slot 0 for instance methods).
-                if lv.slot == 0 && !flags.is_static() {
-                    continue;
-                }
+                if lv.slot == 0 && !flags.is_static() { continue; }
                 local_names.insert(lv.slot, lv.name.clone());
             }
 
-            let emitter = MethodBodyEmitter::new(body, local_names, is_constructor);
-            out.push_str(&emitter.emit());
+            // Type map from LVT (used to emit `Type name = …;` on first assignment).
+            let local_types: std::collections::HashMap<u16, String> = body
+                .local_variables
+                .iter()
+                .map(|lv| (lv.slot, parse_type_descriptor(&lv.descriptor)))
+                .collect();
+
+            let mut emitter = MethodBodyEmitter::new(
+                body,
+                local_names,
+                local_types,
+                pre_declared,
+                is_constructor,
+                returns_void,
+            );
+            emitter.emit()
         } else {
-            out.push_str("        // no body\n");
+            "        // no body\n".to_string()
+        };
+
+        // ── Suppress trivial default constructors ────────────────────────────
+        // A zero-param constructor whose body is empty after the implicit
+        // `super()` suppression adds no information whatsoever.
+        if is_constructor && method.params.is_empty() && body_str.trim().is_empty() {
+            return String::new();
         }
+
+        // ── Assemble final output ────────────────────────────────────────────
+        let mut out = sig;
+        out.push_str(" {\n");
+        out.push_str(&body_str);
         out.push_str("    }\n");
         out
     }

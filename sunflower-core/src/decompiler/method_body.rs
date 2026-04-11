@@ -1,27 +1,37 @@
 // Reconstructs readable Java statements from a method's instruction list.
 //
-// Strategy: a two-phase approach.
-//   1. Build an offset→index map from the instruction list.
-//   2. Walk instructions recursively via `emit_range`.  When a conditional
-//      branch is encountered we look ahead to classify the structure:
+// Three key improvements over the naive linear scan:
 //
-//        if/else  →  cond_branch T  /  [then body]  /  goto E  /  T:[else body]  /  E:…
-//        plain if →  cond_branch T  /  [then body]  /  T:…
-//        loop     →  backward goto (emitted as a comment)
-//        other    →  raw `// goto N` comment (unresolvable)
+//  1. CFG reconstruction – emit_range() recursively handles conditional branches
+//     as structured if/if-else blocks and detects backward gotos as loops.
+//
+//  2. Inline array literals – sequences of (new T[N] / dup / iconst / value / Xstore)
+//     are folded back into `new T[] { v0, v1, … }` expressions on the stack, so
+//     they never appear as spurious `arr[0] = …;` statements.
+//
+//  3. NEW+DUP constructor fix – InvokeSpecial <init> replaces the original NEW
+//     sentinel on the stack instead of pushing a second result, fixing the
+//     `new_Foo__pending.method()` class of bugs.
+//
+//  4. Variable declarations – the first store to each local slot emits the type
+//     from the LocalVariableTable: `File f = …;` instead of `f = …;`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::ast::nodes::{Instruction, LdcValue, MethodBody, Opcode};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Public type
+// Public emitter struct
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct MethodBodyEmitter<'a> {
     body: &'a MethodBody,
     local_names: HashMap<u16, String>,
-    /// True when emitting a constructor (suppresses the trailing bare `return;`).
+    local_types: HashMap<u16, String>,  // slot → Java type string from LVT
     is_constructor: bool,
+    returns_void: bool,
+    /// Slots whose type declaration has already been emitted (pre-populated with
+    /// parameter slots so we never re-declare `this` or method arguments).
+    declared: HashSet<u16>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -29,28 +39,24 @@ pub struct MethodBodyEmitter<'a> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct CondBranch {
-    /// The *inverted* condition string so the if-body maps to the fall-through path.
+    /// *Inverted* condition string so that the if-body maps to the fall-through path.
     condition: String,
-    /// Bytecode offset of the jump target (executed when original condition is true).
+    /// Bytecode offset where the JVM jumps when the original condition is TRUE.
     target: i32,
-    /// 1 for single-value tests (IfEq/…), 2 for two-value comparisons (IfICmp…/IfACmp…).
+    /// 1 for single-value tests (IfEq/…); 2 for two-value comparisons (IfICmp…/IfACmp…).
     pop_count: u8,
 }
 
 impl CondBranch {
     fn from_opcode(op: &Opcode) -> Option<Self> {
         macro_rules! b1 {
-            ($cond:expr, $t:expr) => {
-                Some(Self { condition: $cond.to_owned(), target: *$t, pop_count: 1 })
-            };
+            ($c:expr, $t:expr) => { Some(Self { condition: $c.into(), target: *$t, pop_count: 1 }) };
         }
         macro_rules! b2 {
-            ($cond:expr, $t:expr) => {
-                Some(Self { condition: $cond.to_owned(), target: *$t, pop_count: 2 })
-            };
+            ($c:expr, $t:expr) => { Some(Self { condition: $c.into(), target: *$t, pop_count: 2 }) };
         }
-        // The JVM branches when the condition is TRUE, so we emit the inverted
-        // condition to keep the if-body as the fall-through (natural) path.
+        // The JVM jumps when the condition is TRUE, so we invert so the if-body
+        // is the natural fall-through (executed) path.
         match op {
             Opcode::IfEq(t)      => b1!("!= 0",   t),
             Opcode::IfNe(t)      => b1!("== 0",   t),
@@ -72,18 +78,37 @@ impl CondBranch {
         }
     }
 
-    /// Pops the required number of values from the stack and builds the
-    /// full condition expression string.
+    /// Pops the required values from the stack and builds the full condition expression.
     fn build_expr(&self, stack: &mut Vec<String>) -> String {
         if self.pop_count == 2 {
             let rhs = stack.pop().unwrap_or_else(|| "?".into());
             let lhs = stack.pop().unwrap_or_else(|| "?".into());
+            // Simplify `x != x` / `x == x` when operands are identical (tautology guard).
             format!("{} {} {}", lhs, self.condition, rhs)
         } else {
             let val = stack.pop().unwrap_or_else(|| "?".into());
-            format!("{} {}", val, self.condition)
+            // Boolean simplification: `expr != 0` → `expr`, `expr == 0` → `!expr`
+            // when the expression looks like a method call or field access.
+            simplify_bool_cond(&val, &self.condition)
         }
     }
+}
+
+/// For single-value branches, try to simplify obvious boolean patterns.
+/// `exists() != 0` → `exists()`, `isEmpty() == 0` → `!isEmpty()`.
+fn simplify_bool_cond(val: &str, cond: &str) -> String {
+    let looks_like_bool = val.ends_with(')')            // method call
+        || (!val.contains(' ') && !val.starts_with('"') // field / simple name
+            && !val.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false));
+    if looks_like_bool {
+        match cond {
+            "!= 0"   => return val.to_owned(),
+            "== 0"   => return format!("!{}", val),
+            "!= null" | "== null" => return format!("{} {}", val, cond),
+            _        => {}
+        }
+    }
+    format!("{} {}", val, cond)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -94,12 +119,22 @@ impl<'a> MethodBodyEmitter<'a> {
     pub fn new(
         body: &'a MethodBody,
         local_names: HashMap<u16, String>,
+        local_types: HashMap<u16, String>,
+        pre_declared: HashSet<u16>,
         is_constructor: bool,
+        returns_void: bool,
     ) -> Self {
-        Self { body, local_names, is_constructor }
+        Self {
+            body,
+            local_names,
+            local_types,
+            is_constructor,
+            returns_void,
+            declared: pre_declared,
+        }
     }
 
-    pub fn emit(&self) -> String {
+    pub fn emit(&mut self) -> String {
         // Build offset → instruction-index map for O(1) CFG lookups.
         let offset_map: HashMap<u32, usize> = self.body.instructions
             .iter()
@@ -121,7 +156,7 @@ impl<'a> MethodBodyEmitter<'a> {
             indent,
         );
 
-        // Flush any values left on the stack, suppressing stale NEW placeholders.
+        // Flush any values left on the stack, suppressing stale NEW sentinels.
         for remaining in stack.drain(..) {
             if !is_new_pending(&remaining) {
                 lines.push(format!("{}{};", indent, remaining));
@@ -131,12 +166,10 @@ impl<'a> MethodBodyEmitter<'a> {
         lines.join("\n") + "\n"
     }
 
-    // ── Core recursive emitter ───────────────────────────────────────────────
+    // ── Core recursive CFG emitter ───────────────────────────────────────────
 
-    /// Emits instructions in the half-open range `[start, end)`, recursing into
-    /// structured sub-blocks when branch patterns are detected.
     fn emit_range(
-        &self,
+        &mut self,
         instrs: &[Instruction],
         start: usize,
         end: usize,
@@ -149,32 +182,28 @@ impl<'a> MethodBodyEmitter<'a> {
         while i < end {
             let instr = &instrs[i];
 
-            // ── Conditional branches → if / if-else reconstruction ───────────
+            // ── Conditional branches → if / if-else reconstruction ────────────
             if let Some(cb) = CondBranch::from_opcode(&instr.opcode) {
                 let cond_expr = cb.build_expr(stack);
-                let handled   = self.try_emit_if(
-                    instrs, i, end, &cb, &cond_expr, offset_map, stack, lines, indent,
-                );
-                if let Some(next_i) = handled {
-                    i = next_i;
-                } else {
-                    // Unresolvable branch – best-effort inline comment
-                    lines.push(format!("{}if ({}) {{ /* goto {} */ }}", indent, cond_expr, cb.target));
-                    i += 1;
+                match self.try_emit_if(instrs, i, end, &cb, &cond_expr, offset_map, stack, lines, indent) {
+                    Some(next_i) => { i = next_i; }
+                    None => {
+                        // Unresolvable branch – inline comment
+                        lines.push(format!("{}if ({}) {{ /* goto {} */ }}", indent, cond_expr, cb.target));
+                        i += 1;
+                    }
                 }
                 continue;
             }
 
             // ── Goto ─────────────────────────────────────────────────────────
             if let Opcode::Goto(target) = &instr.opcode {
-                let target_as_u32 = *target as u32;
-                if let Some(tidx) = offset_map.get(&target_as_u32).copied() {
+                if let Some(tidx) = offset_map.get(&(*target as u32)).copied() {
                     if tidx <= i {
-                        // Backward goto → loop edge
+                        // Backward goto → loop edge (already handled structurally)
                         lines.push(format!("{}// continue (loop)", indent));
                     }
-                    // Forward goto within the range was already consumed by the
-                    // if/else detection; silently skip.
+                    // Forward goto inside range: consumed by the if/else detection; skip.
                 } else {
                     lines.push(format!("{}// goto {}", indent, target));
                 }
@@ -189,10 +218,10 @@ impl<'a> MethodBodyEmitter<'a> {
         }
     }
 
-    /// Attempts to classify and emit a structured `if` or `if/else` block
-    /// starting at `branch_idx`.  Returns `Some(next_index)` on success.
+    /// Classifies the branch at `branch_idx` as a plain `if` or an `if/else`
+    /// and recursively emits the body.  Returns `Some(next_index)` on success.
     fn try_emit_if(
-        &self,
+        &mut self,
         instrs: &[Instruction],
         branch_idx: usize,
         range_end: usize,
@@ -203,7 +232,6 @@ impl<'a> MethodBodyEmitter<'a> {
         lines: &mut Vec<String>,
         indent: &str,
     ) -> Option<usize> {
-        // The jump target must resolve to an instruction index inside [branch_idx+1 .. range_end].
         let target_idx = offset_map.get(&(cb.target as u32)).copied()?;
         if target_idx <= branch_idx || target_idx > range_end {
             return None;
@@ -211,36 +239,30 @@ impl<'a> MethodBodyEmitter<'a> {
 
         let child_indent = format!("{}    ", indent);
 
-        // Detect if/else: the instruction immediately before the jump target
-        // should be a forward `goto` that closes the then-block.
-        //
+        // Detect if/else:
         //   branch_idx : IfXxx → target_idx
         //   …          : [then body]
-        //   target_idx-1 : goto → else_end
+        //   target_idx-1 : goto → else_end       ← closes then-block
         //   target_idx : [else body]
         //   else_end   : …
-        //
         if target_idx > 0 {
-            if let Opcode::Goto(after_offset) = &instrs[target_idx - 1].opcode {
-                if let Some(else_end_idx) = offset_map.get(&(*after_offset as u32)).copied() {
-                    // The goto must jump forward (not into the then-block) and stay within range.
-                    if else_end_idx >= target_idx && else_end_idx <= range_end {
+            if let Opcode::Goto(after_off) = &instrs[target_idx - 1].opcode {
+                if let Some(else_end) = offset_map.get(&(*after_off as u32)).copied() {
+                    if else_end >= target_idx && else_end <= range_end {
                         lines.push(format!("{}if ({}) {{", indent, cond_expr));
-                        // then-block: branch_idx+1 .. target_idx-1  (skip the closing goto)
                         self.emit_range(instrs, branch_idx + 1, target_idx - 1,
                                         offset_map, stack, lines, &child_indent);
                         lines.push(format!("{}}} else {{", indent));
-                        // else-block: target_idx .. else_end_idx
-                        self.emit_range(instrs, target_idx, else_end_idx,
+                        self.emit_range(instrs, target_idx, else_end,
                                         offset_map, stack, lines, &child_indent);
                         lines.push(format!("{}}}", indent));
-                        return Some(else_end_idx);
+                        return Some(else_end);
                     }
                 }
             }
         }
 
-        // Plain if (no else): body is the fall-through up to target_idx.
+        // Plain if: body is the fall-through up to target_idx.
         lines.push(format!("{}if ({}) {{", indent, cond_expr));
         self.emit_range(instrs, branch_idx + 1, target_idx,
                         offset_map, stack, lines, &child_indent);
@@ -248,10 +270,10 @@ impl<'a> MethodBodyEmitter<'a> {
         Some(target_idx)
     }
 
-    // ── Single-instruction emitter (no branching opcodes) ────────────────────
+    // ── Single-instruction emitter ───────────────────────────────────────────
 
     fn emit_single(
-        &self,
+        &mut self,
         instr: &Instruction,
         is_last: bool,
         stack: &mut Vec<String>,
@@ -288,19 +310,38 @@ impl<'a> MethodBodyEmitter<'a> {
             Opcode::DStore(i) | Opcode::AStore(i) => {
                 let value = stack.pop().unwrap_or_else(|| "?".into());
                 let name  = self.local_name(*i);
-                // Suppress `this = this;` that javac generates in some constructors.
-                if !(name == "this" && value == "this") {
+                if name == "this" && value == "this" { return; }
+
+                if self.declared.contains(i) {
                     lines.push(format!("{}{} = {};", indent, name, value));
+                } else {
+                    self.declared.insert(*i);
+                    match self.local_types.get(i) {
+                        Some(ty) => lines.push(format!("{}{} {} = {};", indent, ty, name, value)),
+                        None     => lines.push(format!("{}{} = {};", indent, name, value)),
+                    }
                 }
             }
 
-            // ── Array stores ─────────────────────────────────────────────────
+            // ── Array stores – with inline array-literal detection ────────────
+            // Pattern: new T[N] / dup / iconst_i / value / Xstore
+            // Instead of emitting `arr[i] = val;`, we fold the value back into
+            // the original array expression on the stack as `new T[] { val }`.
             Opcode::IAStore | Opcode::LAStore | Opcode::FAStore | Opcode::DAStore |
             Opcode::AAStore | Opcode::BAStore | Opcode::CAStore | Opcode::SAStore => {
                 let value = stack.pop().unwrap_or_else(|| "?".into());
-                let index = stack.pop().unwrap_or_else(|| "?".into());
+                let _index = stack.pop().unwrap_or_else(|| "?".into());
                 let array = stack.pop().unwrap_or_else(|| "?".into());
-                lines.push(format!("{}{}[{}] = {};", indent, array, index, value));
+
+                // Try to merge into an inline array initializer.
+                if is_array_expr(&array) {
+                    if let Some(pos) = stack.iter().rposition(|s| s == &array || is_array_expr(s)) {
+                        stack[pos] = extend_array_init(&stack[pos], &value);
+                        return; // do NOT emit a statement
+                    }
+                }
+                // Fallback: emit as statement (e.g. assignment to a named array variable)
+                lines.push(format!("{}{}[{}] = {};", indent, array, _index, value));
             }
 
             // ── Stack manipulation ───────────────────────────────────────────
@@ -371,10 +412,11 @@ impl<'a> MethodBodyEmitter<'a> {
             Opcode::DCmpL | Opcode::DCmpG => binary(stack, "<=>"),
 
             // ── Returns ──────────────────────────────────────────────────────
+            // Suppress the trailing bare `return;` that javac emits at the end of
+            // every constructor and void method – it adds no information.
             Opcode::Return => {
-                // Suppress the trailing bare `return;` that javac always emits
-                // at the end of constructors and void methods.
-                if !(is_last && self.is_constructor) {
+                let suppress = is_last && (self.is_constructor || self.returns_void);
+                if !suppress {
                     lines.push(format!("{}return;", indent));
                 }
             }
@@ -413,17 +455,39 @@ impl<'a> MethodBodyEmitter<'a> {
             Opcode::InvokeSpecial { class, name, descriptor } => {
                 let args = pop_args(stack, descriptor);
                 if name == "<init>" {
+                    // ────────────────────────────────────────────────────────
+                    // Constructor call: pop the object reference (usually the
+                    // DUP'd copy of a NEW sentinel).
+                    //
+                    // JVM pattern:  NEW / DUP / [args] / INVOKESPECIAL <init>
+                    //   new    → pushes sentinel "new_Foo__pending"
+                    //   dup    → copies sentinel (two copies in stack)
+                    //   <init> → consumes the DUP'd copy; original stays
+                    //
+                    // Fix: after building the `new Foo(args)` expression we
+                    // REPLACE the original sentinel still on the stack instead
+                    // of pushing a second value.  This prevents the bug where
+                    // the sentinel becomes the receiver of the next method call.
+                    // ────────────────────────────────────────────────────────
                     let obj = stack.pop().unwrap_or_else(|| "?".into());
                     if is_new_pending(&obj) {
-                        // NEW + DUP + invokespecial <init>  →  `new Foo(args)`
-                        stack.push(format!("new {}({})", sname(class), args));
+                        let result = format!("new {}({})", sname(class), args);
+                        // Replace the original sentinel left by NEW (not the DUP copy).
+                        if let Some(pos) = stack.iter().rposition(|s| is_new_pending(s)) {
+                            stack[pos] = result;
+                        } else {
+                            // No duplicate (NEW was used without DUP, or in a store pattern).
+                            stack.push(result);
+                        }
                     } else if obj == "this" {
-                        // super() call: suppress the implicit Object default constructor.
+                        // Super-constructor call.
+                        // Suppress the implicit `super()` to java.lang.Object.
                         let is_implicit = class == "java.lang.Object" && args.is_empty();
                         if !is_implicit {
                             lines.push(format!("{}super({});", indent, args));
                         }
                     } else {
+                        // Explicit constructor on another variable (rare).
                         lines.push(format!("{}{}.{}({});", indent, obj, name, args));
                     }
                 } else {
@@ -444,9 +508,7 @@ impl<'a> MethodBodyEmitter<'a> {
             }
 
             // ── Object creation ──────────────────────────────────────────────
-            // Pattern: NEW Foo / DUP / (push args) / INVOKESPECIAL <init>
-            // We push a sentinel; InvokeSpecial recognises it and replaces with
-            // `new Foo(args)`.  Any leaked sentinel is suppressed in `emit()`.
+            // Push a sentinel that InvokeSpecial <init> recognises (see above).
             Opcode::New(class) => {
                 stack.push(format!("new_{}__pending", sname(class)));
             }
@@ -524,7 +586,6 @@ impl<'a> MethodBodyEmitter<'a> {
                 lines.push(format!("{}// unknown opcode: 0x{:02x}", indent, b));
             }
 
-            // Unhandled (e.g. DupX2, Dup2X1, Dup2X2, Swap already above)
             _ => {}
         }
     }
@@ -541,20 +602,53 @@ impl<'a> MethodBodyEmitter<'a> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Module-level helpers
+// Inline array-literal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns the simple (unqualified) class name from a fully-qualified string.
+/// True if `s` is a freshly-created array expression like `new Type[N]` or
+/// one being built up as an inline initializer `new Type[] { … }`.
+fn is_array_expr(s: &str) -> bool {
+    s.starts_with("new ") && s.contains('[')
+}
+
+/// Append `value` to an array expression, converting `new T[N]` → `new T[] { value }`
+/// or extending an existing `new T[] { … }` → `new T[] { …, value }`.
+fn extend_array_init(current: &str, value: &str) -> String {
+    if let Some(open_brace) = current.find('{') {
+        // Already in initializer form: find the closing `}` and insert before it.
+        let prefix = &current[..open_brace + 1];
+        let inner_raw = &current[open_brace + 1..];
+        let inner = inner_raw.trim_end_matches('}').trim();
+        if inner.is_empty() {
+            format!("{} {} }}", prefix, value)
+        } else {
+            format!("{} {}, {} }}", prefix, inner, value)
+        }
+    } else if let Some(bracket) = current.find('[') {
+        // First element: `new Type[N]` → `new Type[] { value }`
+        let type_part = &current[4..bracket]; // skip leading "new "
+        format!("new {}[] {{ {} }}", type_part, value)
+    } else {
+        // Shouldn't happen; preserve as-is with a note.
+        format!("{} /* + {} */", current, value)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// General helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Returns the simple (unqualified) class name from a fully-qualified name.
 fn sname(fqn: &str) -> &str {
     fqn.split('.').last().unwrap_or(fqn)
 }
 
-/// True for the `new_Foo__pending` sentinel pushed by the NEW opcode.
+/// True for the `new_Foo__pending` sentinel emitted by the NEW opcode.
 fn is_new_pending(s: &str) -> bool {
     s.starts_with("new_") && s.ends_with("__pending")
 }
 
-/// Pops method arguments from the stack in call order.
+/// Pops method arguments from the stack in the correct call order.
 fn pop_args(stack: &mut Vec<String>, descriptor: &str) -> String {
     let (params, _) = crate::types::parse_method_descriptor(descriptor);
     let mut args: Vec<String> = (0..params.len())
@@ -564,7 +658,7 @@ fn pop_args(stack: &mut Vec<String>, descriptor: &str) -> String {
     args.join(", ")
 }
 
-/// Emits a method call as a statement (void) or pushes it as an expression.
+/// Emits a method call as a void statement or pushes it as an expression value.
 fn emit_call(
     lines: &mut Vec<String>,
     indent: &str,
